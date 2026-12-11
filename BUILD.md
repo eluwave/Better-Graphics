@@ -19,4 +19,5 @@ The script writes the ZIP to `dist/`. Pass `-ModsDirectory` to also install into
 ## Credits
 
 - **eluwave** — Better Graphics.
+- **Sol 6.2**
 - **UE4SS Team** — UE4SS.
