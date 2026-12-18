@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)] [string] $Ue4ssSource,
     [Parameter(Mandatory)] [string] $Ue4ssDll,
+    [Parameter(Mandatory)] [string] $PakDirectory,
     [string] $ModsDirectory,
     [string] $ImGuiSource,
     [string] $FmtSource,
@@ -10,6 +11,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$assets = foreach ($extension in 'pak','sig') {
+    $file = Get-Item -LiteralPath (Join-Path $PakDirectory "BPBetterGraphics_5_P.$extension")
+    if ($file.PSIsContainer -or $file.Length -eq 0) { throw "Invalid graphics file $file" }
+    $file.FullName
+}
 $source = (Resolve-Path -LiteralPath $Ue4ssSource).Path
 $loader = (Resolve-Path -LiteralPath $Ue4ssDll).Path
 $revision = & git.exe -C $source rev-parse --short=8 HEAD
@@ -102,13 +108,15 @@ New-Item -ItemType File -Force -Path (Join-Path $package 'enabled.txt') | Out-Nu
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination $package
 Copy-Item -LiteralPath (Join-Path $fmt 'LICENSE') -Destination (Join-Path $package 'fmt-LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination (Join-Path $package 'UE4SS-LICENSE.txt')
-$zip = Join-Path $dist 'BetterGraphics-1.0.0.zip'
+Copy-Item -LiteralPath $assets -Destination $package -Force
+$zip = Join-Path $dist 'BetterGraphics-2.0.0.zip'
 Compress-Archive -Path $package -DestinationPath $zip -Force
 if ($ModsDirectory) {
     $mods = (Resolve-Path -LiteralPath $ModsDirectory).Path
     $installed = Join-Path $mods 'BetterGraphics'
     $installedDlls = Join-Path $installed 'dlls'
     New-Item -ItemType Directory -Force $installedDlls | Out-Null
+    Copy-Item -LiteralPath $assets -Destination $installed -Force
     Copy-Item -LiteralPath (Join-Path $dlls 'main.dll') -Destination $installedDlls -Force
     Copy-Item -LiteralPath (Join-Path $package 'README.md'), (Join-Path $package 'UE4SS-LICENSE.txt'), (Join-Path $package 'fmt-LICENSE.txt') -Destination $installed -Force
     New-Item -ItemType File -Force -Path (Join-Path $installed 'enabled.txt') | Out-Null

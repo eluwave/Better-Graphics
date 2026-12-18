@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>
+#include <thread>
+#include "mount.hpp"
+extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 #include <chrono>
 #include <cstddef>
@@ -13,6 +16,11 @@
 #include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/UnrealVersion.hpp>
+
+#include <Unreal/UEngine.hpp>
+#include <Unreal/World.hpp>
+#include <Unreal/AActor.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
 
 namespace
 {
@@ -118,13 +126,37 @@ namespace
         BetterGraphics()
         {
             ModName = STR("Better Graphics");
-            ModVersion = STR("1.0.0");
+            ModVersion = STR("2.0.0");
             ModAuthors = STR("eluwave");
-            ModDescription = STR("Better Graphics hair palette fix for Sword Art Online: Fatal Bullet.");
+            ModDescription = STR("Better Graphics Blueprint and hair palette fix for Sword Art Online: Fatal Bullet.");
+        }
+
+        // Replacement materials must be visible before the game's first asset loads.
+        // As in AdvancedCustomizationColors, never use reflection on this worker.
+        void on_cpp_mods_loaded() override
+        {
+            if (startup.joinable()) return;
+            startup = std::jthread([this](std::stop_token stop) {
+                graphicsPak::StartupGate gate;
+                const auto start = GetTickCount64();
+                while (!stop.stop_requested() && GetTickCount64() - start < 30000)
+                {
+                    graphicsPak::ArchiveList list;
+                    auto result = graphicsPak::probe(image, list);
+                    if (result == Status::Incompatible) return;
+                    if (gate.ready(list, GetTickCount64()))
+                    {
+                        mount(&list);
+                        if (status != Status::Waiting) return;
+                    }
+                    Sleep(15);
+                }
+            });
         }
 
         void on_unreal_init() override
         {
+            startup = {}; // Join before accessing the mount state on the game thread.
             if (!Version::IsEqual(4, 17))
             {
                 Output::send<LogLevel::Warning>(STR("[Better Graphics] Expected Unreal Engine 4.17; no changes made.\n"));
@@ -135,6 +167,39 @@ namespace
                 Output::send<LogLevel::Warning>(STR("[Better Graphics] EngineTick unavailable; no changes made.\n"));
                 return;
             }
+            graphics = Hook::RegisterEngineTickPreCallback(
+                [this](Hook::TCallbackIterationData<void>& info, UEngine* engine, float, bool) {
+                    const auto now = Clock::now();
+                    if (now < nextGraphics) return;
+                    nextGraphics = now + std::chrono::milliseconds(250);
+                    try
+                    {
+                        if (status == Status::Waiting) mount(nullptr);
+                        if (status == Status::Waiting) return;
+                        if (status != Status::Mounted)
+                        {
+                            const auto reason = status == Status::Legacy ? L"Legacy LogicMods PAK found. Leaving it to BPModLoader." :
+                                status == Status::Missing ? L"Missing or empty BPBetterGraphics_5_P.pak or .sig." :
+                                status == Status::Incompatible ? L"Unsupported game executable or platform." :
+                                L"PAK mount rejected.";
+                            Output::send<LogLevel::Warning>(STR("[Better Graphics] {}\n"), reason);
+                            info.RemoveSelf();
+                            return;
+                        }
+                        if (!reported)
+                        {
+                            Output::send<LogLevel::Normal>(STR("[Better Graphics] Mounted BPBetterGraphics_5_P.pak.\n"));
+                            reported = true;
+                        }
+                        ensureActor(engine);
+                    }
+                    catch (const std::exception& e)
+                    {
+                        Output::send<LogLevel::Warning>(STR("[Better Graphics] Blueprint startup failed: {}\n"), to_wstring(e.what()));
+                        info.RemoveSelf();
+                    }
+                }, {false, false, STR("BetterGraphics"), STR("LoadGraphics")});
+
             callback = Hook::RegisterEngineTickPreCallback(
                 [this](Hook::TCallbackIterationData<void>& info, UEngine*, float, bool) {
                     using namespace std::chrono_literals;
@@ -158,11 +223,82 @@ namespace
 
         ~BetterGraphics() override
         {
+            if (graphics) Hook::UnregisterCallback(graphics);
             if (callback)
                 Hook::UnregisterCallback(callback);
         }
 
     private:
+        using Status = graphicsPak::Status;
+        void mount(const graphicsPak::ArchiveList* expected) noexcept
+        {
+            try
+            {
+                std::wstring path(32768, L'\0');
+                auto n = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), path.data(), DWORD(path.size()));
+                if (!n || n >= path.size()) { status = Status::Missing; return; }
+                path.resize(n);
+                status = graphicsPak::attempt(image, path, expected);
+            }
+            catch (...) { status = Status::Rejected; }
+        }
+
+        void ensureActor(UEngine* engine)
+        {
+            if (!engine) return;
+            auto viewport = engine->GetValuePtrByPropertyNameInChain<UObject*>(STR("GameViewport"));
+            if (!viewport || !*viewport) return;
+            auto current = (*viewport)->GetValuePtrByPropertyNameInChain<UWorld*>(STR("World"));
+            if (!current || !*current) return;
+            auto world = *current;
+            auto level = world->GetValuePtrByPropertyNameInChain<UObject*>(STR("PersistentLevel"));
+            if (!level || !*level) return;
+
+            constexpr auto path = STR("/Game/Mods/BPBetterGraphics_5_P/ModActor.ModActor_C");
+            // Resolve by name instead of holding a UObject across garbage collection.
+            if (!actorPath.empty())
+            {
+                auto actor = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, actorPath.c_str());
+                // Other Blueprint mods also use ModActor_C and may reuse this name on reload.
+                if (actor && actor->GetOuterPrivate() == *level && actor->GetClassPrivate()->GetPathName() == path)
+                    return;
+                actorPath.clear();
+            }
+            FAssetData data;
+            data.SetObjectPath(FName(path, FNAME_Add));
+            auto object = UAssetRegistryHelpers::GetAsset(data);
+            if (object && object->IsA(UClass::StaticClass()))
+            {
+                auto type = static_cast<UClass*>(object);
+                if (type->IsChildOf(AActor::StaticClass()))
+                {
+                    std::vector<UObject*> existing;
+                    UObjectGlobals::FindAllOf(STR("ModActor_C"), existing);
+                    for (auto actor : existing)
+                        if (actor->GetClassPrivate() == type && static_cast<AActor*>(actor)->GetWorld() == world)
+                        {
+                            actorPath = actor->GetPathName();
+                            return;
+                        }
+                    if (auto actor = world->SpawnActor(type))
+                    {
+                        actorPath = actor->GetPathName();
+                        Output::send<LogLevel::Normal>(STR("[Better Graphics] Spawned {}\n"), actorPath);
+                        return;
+                    }
+                }
+            }
+            Output::send<LogLevel::Warning>(STR("[Better Graphics] Could not load or spawn {}. Retrying.\n"), path);
+            nextGraphics = Clock::now() + std::chrono::seconds(5);
+        }
+
+        unsigned char* image = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
+        Status status = Status::Waiting;
+        bool reported{};
+        StringType actorPath;
+        Clock::time_point nextGraphics{};
+        Hook::GlobalCallbackId graphics{};
+        std::jthread startup;
         Hook::GlobalCallbackId callback{};
         Clock::time_point nextAttempt{};
     };
